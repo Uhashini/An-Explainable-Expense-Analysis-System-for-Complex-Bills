@@ -24,7 +24,13 @@ import re
 
 from app.database.postgres_client import (
     get_db, Receipt, ReceiptItem, FoodItem, Nutrition,
-    HealthIndicators, UserProfile
+    HealthIndicators, UserProfile, UserOnboarding
+)
+from app.services.forecasting_engine import (
+    compute_personalized_rda,
+    forecast_weekly_nutrient_trends,
+    load_db_prescriptive_candidates,
+    optimize_basket_for_gaps,
 )
 
 router = APIRouter()
@@ -235,10 +241,15 @@ def get_nutrition_forecast(user_id: int, db: Session = Depends(get_db)):
       "dataSource": "db" | "builtin"
     }
     """
-    # ── 0. Verify user ────────────────────────────────────────────────────────
+    # ── 0. Verify user & fetch onboarding personalization ────────────────────
     user = db.query(UserProfile).filter(UserProfile.user_id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+
+    onboarding = db.query(UserOnboarding).filter(UserOnboarding.user_id == user_id).first()
+    personal_rda = compute_personalized_rda(onboarding)
+    household_size = personal_rda["household_size"]
+    effective_rda = {k: personal_rda[k] for k in RDA}
 
     # ── 1. Fetch all receipts + items ─────────────────────────────────────────
     all_receipts = db.query(Receipt).filter(Receipt.user_id == user_id).all()
@@ -261,27 +272,44 @@ def get_nutrition_forecast(user_id: int, db: Session = Depends(get_db)):
             "dataSource": "none",
         }
 
-    # ── 2. Determine date span for per-day averaging ──────────────────────────
+    # ── 2. Determine date span & map receipts to ISO weeks ──────────────────
     today = date.today()
     dates = [_parse_date(r.date) for r in all_receipts]
     dates = [d for d in dates if d is not None]
 
+    # Prefer recent 90-day active window if receipts exist in that window
     if dates:
         latest = max(dates)
-        # Filter out extreme multi-year historical outliers (e.g. 10+ year old test receipts)
-        valid_dates = [d for d in dates if (latest - d).days <= 365]
-        if valid_dates:
-            earliest_valid = min(valid_dates)
-            span_days = max((latest - earliest_valid).days + 7, len(valid_dates) * 4)
+        recent_receipts = [
+            r for r in all_receipts
+            if (_parse_date(r.date) is not None and (latest - _parse_date(r.date)).days <= 90)
+        ]
+        active_receipts = recent_receipts if recent_receipts else all_receipts
+        active_dates = [_parse_date(r.date) for r in active_receipts if _parse_date(r.date) is not None]
+        if active_dates:
+            earliest_valid = min(active_dates)
+            span_days = max((latest - earliest_valid).days + 7, len(active_dates) * 4)
         else:
-            span_days = max(len(all_receipts) * 5, 7)
+            span_days = max(len(active_receipts) * 5, 7)
     else:
-        span_days = max(len(all_receipts) * 5, 7)
+        active_receipts = all_receipts
+        span_days = max(len(active_receipts) * 5, 7)
 
     span_days = max(span_days, 7)
 
-    # ── 3. Aggregate nutrition across ALL items (batch-queried for speed) ───────
+    receipt_week_map: Dict[int, str] = {}
+    for r in active_receipts:
+        d = _parse_date(r.date)
+        if d:
+            iso = d.isocalendar()
+            receipt_week_map[r.receipt_id] = f"{iso[0]}-W{iso[1]:02d}"
+        else:
+            receipt_week_map[r.receipt_id] = "0000-W00"
+
+    # ── 3. Aggregate nutrition across active items (batch-queried for speed) ──
     nutrient_totals: Dict[str, float] = defaultdict(float)
+    weekly_nutrients: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    weekly_health_counts: Dict[str, List[int]] = defaultdict(lambda: [0, 0])  # [healthy, total]
     healthy_count   = 0
     total_count     = 0
     data_source     = "none"
@@ -289,7 +317,7 @@ def get_nutrition_forecast(user_id: int, db: Session = Depends(get_db)):
     unhealthy_items : List[str] = []
     category_counts : Dict[str, Dict] = defaultdict(lambda: {"items": 0, "healthy": True})
 
-    receipt_ids = [r.receipt_id for r in all_receipts]
+    receipt_ids = [r.receipt_id for r in active_receipts]
     all_items = (
         db.query(ReceiptItem)
         .filter(ReceiptItem.receipt_id.in_(receipt_ids))
@@ -316,6 +344,8 @@ def get_nutrition_forecast(user_id: int, db: Session = Depends(get_db)):
         item_name   = item.name or ""
         qty_str     = item.quantity or ""
         serving_factor = _estimate_serving_factor(item_name, qty_str)
+        wk_key = receipt_week_map.get(item.receipt_id, "0000-W00")
+        weekly_health_counts[wk_key][1] += 1
 
         nutrition_data = None
         is_healthy     = None
@@ -357,16 +387,32 @@ def get_nutrition_forecast(user_id: int, db: Session = Depends(get_db)):
                     data_source = "builtin"
 
         if nutrition_data:
-            nutrient_totals["calories_kcal"]   += nutrition_data["cal"]  * serving_factor
-            nutrient_totals["protein_g"]        += nutrition_data["prot"] * serving_factor
-            nutrient_totals["carbohydrates_g"]  += nutrition_data["carb"] * serving_factor
-            nutrient_totals["fat_g"]            += nutrition_data["fat"]  * serving_factor
-            nutrient_totals["fiber_g"]          += nutrition_data["fib"]  * serving_factor
-            nutrient_totals["sugar_g"]          += nutrition_data["sug"]  * serving_factor
+            # Normalize per-capita by household_size
+            cal_add  = (nutrition_data["cal"]  * serving_factor) / household_size
+            prot_add = (nutrition_data["prot"] * serving_factor) / household_size
+            carb_add = (nutrition_data["carb"] * serving_factor) / household_size
+            fat_add  = (nutrition_data["fat"]  * serving_factor) / household_size
+            fib_add  = (nutrition_data["fib"]  * serving_factor) / household_size
+            sug_add  = (nutrition_data["sug"]  * serving_factor) / household_size
+
+            nutrient_totals["calories_kcal"]   += cal_add
+            nutrient_totals["protein_g"]        += prot_add
+            nutrient_totals["carbohydrates_g"]  += carb_add
+            nutrient_totals["fat_g"]            += fat_add
+            nutrient_totals["fiber_g"]          += fib_add
+            nutrient_totals["sugar_g"]          += sug_add
+
+            weekly_nutrients[wk_key]["calories_kcal"]   += cal_add / 7.0
+            weekly_nutrients[wk_key]["protein_g"]        += prot_add / 7.0
+            weekly_nutrients[wk_key]["carbohydrates_g"]  += carb_add / 7.0
+            weekly_nutrients[wk_key]["fat_g"]            += fat_add / 7.0
+            weekly_nutrients[wk_key]["fiber_g"]          += fib_add / 7.0
+            weekly_nutrients[wk_key]["sugar_g"]          += sug_add / 7.0
 
         # Healthy / unhealthy tracking
         if is_healthy is True:
             healthy_count += 1
+            weekly_health_counts[wk_key][0] += 1
             display_name = item_name.title().strip()[:30]
             if display_name and display_name not in healthy_items:
                 healthy_items.append(display_name)
@@ -381,7 +427,17 @@ def get_nutrition_forecast(user_id: int, db: Session = Depends(get_db)):
         if is_healthy is False:
             category_counts[cat_key]["healthy"] = False
 
-    # ── 4. Calculate per-day averages ─────────────────────────────────────────
+    # ── 4. Fit Time-Decayed Weighted Ridge Trend Model ────────────────────────
+    valid_weeks = sorted(k for k in weekly_nutrients.keys() if k != "0000-W00")
+    weekly_records = []
+    for wk in valid_weeks:
+        h_cnt, t_cnt = weekly_health_counts[wk]
+        wk_hbs = (h_cnt / t_cnt * 100.0) if t_cnt > 0 else 0.0
+        weekly_records.append((wk, dict(weekly_nutrients[wk]), wk_hbs))
+
+    ml_trend = forecast_weekly_nutrient_trends(weekly_records)
+
+    # ── 5. Calculate per-day averages & compare against personalized RDA ──────
     CATEGORY_COLORS_MAP = {
         "Fruits":     "#4CAF50", "Vegetables": "#8BC34A", "Dairy":  "#94B6EF",
         "Eggs":       "#FFC107", "Meat":       "#E91E63",  "Seafood":"#00BCD4",
@@ -393,50 +449,59 @@ def get_nutrition_forecast(user_id: int, db: Session = Depends(get_db)):
     nutrients_out: Dict[str, Any] = {}
     gaps: List[str] = []
     excesses: List[str] = []
+    daily_gap_amounts: Dict[str, float] = {}
 
-    for key, rda_val in RDA.items():
+    for key, rda_val in effective_rda.items():
         total = round(nutrient_totals.get(key, 0.0), 1)
         per_day = round(total / span_days, 1)
+        trend_info = ml_trend.get("nutrients", {}).get(key, {})
         pct = round((per_day / rda_val) * 100, 1) if rda_val > 0 else 0.0
         nutrients_out[key] = {
             "label":  NUTRIENT_LABELS[key],
             "unit":   NUTRIENT_UNITS[key],
             "total":  total,
             "perDay": per_day,
+            "projectedNextWeek": trend_info.get("projectedNextWeekPerDay", per_day),
+            "trendDirection": trend_info.get("direction", "Stable"),
             "rda":    rda_val,
             "pct":    pct,
             "color":  NUTRIENT_COLORS[key],
         }
-        # Gap = below 60% of RDA
-        if 0 < pct < 60 and key != "sugar_g":
+        # Gap = below 75% of personalized RDA
+        if 0 < pct < 75 and key != "sugar_g":
             gaps.append(NUTRIENT_LABELS[key])
-        # Excess = above 130% of RDA (only flag sugar + fat as excess)
+            daily_gap_amounts[key] = max(0.0, round(rda_val - per_day, 1))
+        # Excess = above 130% of RDA (flag sugar + fat as excess)
         if pct > 130 and key in ("sugar_g", "fat_g"):
             excesses.append(NUTRIENT_LABELS[key])
 
-    # ── 5. Healthy basket score ───────────────────────────────────────────────
+    # ── 6. Healthy basket score & Linear Programming Prescriptive Optimizer ───
     healthy_score = round((healthy_count / total_count) * 100) if total_count > 0 else 0
+    db_candidates = load_db_prescriptive_candidates(db, user_id=user_id)
+    lp_plan = optimize_basket_for_gaps(
+        daily_gaps=daily_gap_amounts,
+        food_preference=getattr(onboarding, "food_preference", "") if onboarding else "",
+        allergies=getattr(onboarding, "allergies", "") if onboarding else "",
+        custom_candidates=db_candidates,
+    )
 
-    # ── 6. Smart suggestion ───────────────────────────────────────────────────
+    # ── 7. Smart suggestion ───────────────────────────────────────────────────
+    lp_items = lp_plan.get("items", [])
     if total_count == 0:
         suggestion = "Upload a receipt to start tracking your nutrition forecast."
     elif not nutrients_out:
         suggestion = "Your items couldn't be matched to nutrition data yet. Try uploading clearer receipts."
+    elif lp_items and gaps:
+        rec_str = " + ".join(f"{it['name']} ({it['recommendedGrams']}g, ~₹{it['estimatedCost']:.0f})" for it in lp_items[:2])
+        suggestion = (
+            f"Low on {', '.join(gaps[:2])}. Lowest-cost fix (~₹{lp_plan['estimated_weekly_cost']:.0f}/wk): "
+            f"add {rec_str}."
+        )
     elif gaps and excesses:
         suggestion = (
             f"Your basket is low on {', '.join(gaps[:2])} and high on {', '.join(excesses[:2])}. "
             "Add more whole foods like leafy greens, pulses, and fruits."
         )
-    elif gaps:
-        top_gap = gaps[0]
-        if top_gap == "Protein":
-            suggestion = "Your basket is low on protein. Consider adding eggs, paneer, dal, or chicken to your next shop."
-        elif top_gap == "Fiber":
-            suggestion = "Fiber is below target. Add more vegetables, oats, and whole grains to improve gut health."
-        elif top_gap == "Calories":
-            suggestion = "Calorie intake from purchased foods seems low. Make sure you're buying enough staples like rice, wheat, and pulses."
-        else:
-            suggestion = f"Your {top_gap} intake from groceries is below the recommended level. Consider diversifying your basket."
     elif excesses:
         top_excess = excesses[0]
         suggestion = f"Your basket has high {top_excess} content. Consider swapping some processed items for whole food alternatives."
@@ -447,7 +512,7 @@ def get_nutrition_forecast(user_id: int, db: Session = Depends(get_db)):
     else:
         suggestion = "Your basket has room for improvement. Try replacing some processed items with fresh vegetables, fruits, and whole grains."
 
-    # ── 7. Categories summary ─────────────────────────────────────────────────
+    # ── 8. Categories summary ─────────────────────────────────────────────────
     categories_out = [
         {
             "name":    cat,
@@ -459,19 +524,24 @@ def get_nutrition_forecast(user_id: int, db: Session = Depends(get_db)):
     ]
 
     return {
-        "month":             today.strftime("%B").upper(),
-        "year":              today.year,
-        "healthyBasketScore": healthy_score,
-        "totalItems":        total_count,
-        "healthyItems":      healthy_count,
-        "nutrients":         nutrients_out,
-        "gaps":              gaps,
-        "excesses":          excesses,
-        "suggestion":        suggestion,
-        "topHealthyItems":   healthy_items[:5],
-        "topUnhealthyItems": unhealthy_items[:3],
-        "categories":        categories_out,
-        "hasSufficientData": total_count > 0,
-        "dataSource":        data_source,
-        "spanDays":          span_days,
+        "month":               today.strftime("%B").upper(),
+        "year":                today.year,
+        "healthyBasketScore":  healthy_score,
+        "totalItems":          total_count,
+        "healthyItems":        healthy_count,
+        "nutrients":           nutrients_out,
+        "gaps":                gaps,
+        "excesses":            excesses,
+        "suggestion":          suggestion,
+        "topHealthyItems":     healthy_items[:5],
+        "topUnhealthyItems":   unhealthy_items[:3],
+        "categories":          categories_out,
+        "hasSufficientData":   total_count > 0,
+        "dataSource":          data_source,
+        "spanDays":            span_days,
+        "modelUsed":           ml_trend["model_used"],
+        "personalizedRda":     personal_rda["is_personalized"],
+        "householdSize":       household_size,
+        "weeklyTrend":         ml_trend,
+        "optimalAdditions":    lp_plan,
     }
